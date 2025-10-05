@@ -1,0 +1,120 @@
+# === Imports ===
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from sklearn.preprocessing import MultiLabelBinarizer
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import f1_score
+
+# === Load data ===
+TRAIN_EMB = "/kaggle/input/icd-10-classification/embeddings_1.npy"
+TRAIN_LABELS = "/kaggle/input/icd-10-classification/icd_codes_1.txt"
+TEST_EMB = "/kaggle/input/icd-10-classification/test_data.npy"
+
+X_train = np.load(TRAIN_EMB)
+X_test = np.load(TEST_EMB)
+
+with open(TRAIN_LABELS, "r") as f:
+    raw_labels = [line.strip() for line in f if line.strip()]
+y_labels = [line.split(";") for line in raw_labels]
+mlb = MultiLabelBinarizer()
+Y_train = mlb.fit_transform(y_labels)
+classes = list(mlb.classes_)
+
+# Train/validation split
+X_tr, X_val, Y_tr, Y_val = train_test_split(X_train, Y_train, test_size=0.1, random_state=42)
+
+# Convert to tensors
+X_tr_tensor = torch.tensor(X_tr, dtype=torch.float32)
+Y_tr_tensor = torch.tensor(Y_tr, dtype=torch.float32)
+X_val_tensor = torch.tensor(X_val, dtype=torch.float32)
+Y_val_tensor = torch.tensor(Y_val, dtype=torch.float32)
+X_test_tensor = torch.tensor(X_test, dtype=torch.float32)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# === Define FFNN model ===
+class BERT_FFNN(nn.Module):
+    def __init__(self, input_dim, hidden_dim, output_dim):
+        super(BERT_FFNN, self).__init__()
+        self.model = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+            nn.Linear(hidden_dim, output_dim),
+            nn.Sigmoid()
+        )
+        
+    def forward(self, x):
+        return self.model(x)
+
+input_dim = X_train.shape[1]   # 1024 for BERT embeddings
+hidden_dim = 1024
+output_dim = len(classes)
+
+model = BERT_FFNN(input_dim, hidden_dim, output_dim).to(device)
+# === Loss & Optimizer ===
+criterion = nn.BCELoss()
+optimizer = optim.Adam(model.parameters(), lr=5e-4, weight_decay=1e-5)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.5, patience=2)
+
+
+# Training parameters
+epochs = 25
+batch_size = 256
+n_samples = X_tr_tensor.shape[0]
+
+# === Training loop ===
+for epoch in range(epochs):
+    model.train()
+    total_loss = 0
+    indices = torch.randperm(n_samples)
+    for i in range(0, n_samples, batch_size):
+        batch_idx = indices[i:i+batch_size]
+        xb = X_tr_tensor[batch_idx].to(device)
+        yb = Y_tr_tensor[batch_idx].to(device)
+
+        optimizer.zero_grad()
+        preds = model(xb)
+        loss = criterion(preds, yb)
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+    
+    # Validation F1 per epoch
+    model.eval()
+    with torch.no_grad():
+        val_preds = model(X_val_tensor.to(device)).cpu().numpy()
+        val_preds_bin = (val_preds >= 0.5).astype(int)
+        f1 = f1_score(Y_val, val_preds_bin, average='micro')
+    print(f"Epoch {epoch+1}/{epochs}, Loss: {total_loss:.4f}, Val Micro F1: {f1:.4f}")
+# === Predict on Test Data ===
+model.eval()
+threshold = 0.5
+test_preds = []
+with torch.no_grad():
+    for i in range(0, X_test_tensor.shape[0], batch_size):
+        xb = X_test_tensor[i:i+batch_size].to(device)
+        probs = model(xb).cpu().numpy()
+        for row_probs in probs:
+            chosen_idx = np.where(row_probs >= threshold)[0].tolist()
+            if len(chosen_idx) == 0:
+                chosen_idx = [int(np.argmax(row_probs))]
+            chosen_codes = [classes[j] for j in chosen_idx]
+            test_preds.append(";".join(sorted(chosen_codes)))
+
+# === Save Submission CSV ===
+submission = pd.DataFrame({
+    "id": range(1, X_test_tensor.shape[0]+1),
+    "labels": test_preds
+})
+submission.to_csv("/kaggle/working/submission_bert_ffnn.csv", index=False)
+print("✅ Submission saved to /kaggle/working/submission_bert_ffnn.csv")
+print(submission)
+
+
+
